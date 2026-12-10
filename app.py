@@ -2713,8 +2713,84 @@ def get_host_nginx_config(host_id: int, db: Session = Depends(get_db)):
 # ---------------------------------------------------------
 # Nginx Backup & Server Migration Engine (Import & Export .conf)
 # ---------------------------------------------------------
+def mask_nginx_comments(text: str) -> str:
+    """
+    Returns a copy of the text with every '#' comment replaced by spaces (newlines kept),
+    so character offsets still line up with the original. Quoted strings are respected.
+    """
+    out = list(text)
+    quote = None
+    in_comment = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+            else:
+                out[i] = " "
+        elif quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#":
+            in_comment = True
+            out[i] = " "
+        i += 1
+    return "".join(out)
+
+def extract_nginx_server_blocks(content: str) -> list:
+    """
+    Extracts every complete `server { ... }` block from Nginx config text using brace matching.
+    Commented-out blocks are ignored. Returns a list of (original_text, comment_free_text) tuples,
+    where original_text includes the `server {` header and the closing brace.
+    """
+    masked = mask_nginx_comments(content)
+    blocks = []
+    pos = 0
+    pattern = re.compile(r'(?<![\w$])server\s*\{', re.IGNORECASE)
+    while True:
+        m = pattern.search(masked, pos)
+        if not m:
+            break
+        depth = 0
+        quote = None
+        end = None
+        j = m.end() - 1  # index of the opening brace
+        while j < len(masked):
+            ch = masked[j]
+            if quote:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in ("'", '"'):
+                quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = j + 1
+                    break
+            j += 1
+        if end is None:
+            break  # unbalanced braces: stop rather than import a truncated block
+        blocks.append((content[m.start():end], masked[m.start():end]))
+        pos = end
+    return blocks
+
 def parse_nginx_server_block(text: str) -> dict:
     """Parses an Nginx server block to extract domain names, upstream targets, root, PHP-FPM, SSL, and features for server migration."""
+    # Keep '# Reason:' annotations (written by the suspension page) before stripping comments
+    reason_match = re.search(r'#\s*Reason:\s*([^\n]+)', text, re.IGNORECASE)
+    text = mask_nginx_comments(text)
     domains = []
     server_name_match = re.search(r'server_name\s+([^;]+);', text, re.IGNORECASE)
     if server_name_match:
@@ -2755,7 +2831,6 @@ def parse_nginx_server_block(text: str) -> dict:
     is_suspended = bool(re.search(r'503|suspended', text, re.IGNORECASE))
 
     suspended_reason = "Administrative Policy Suspension"
-    reason_match = re.search(r'#\s*Reason:\s*([^\n]+)', text, re.IGNORECASE)
     if reason_match:
         suspended_reason = reason_match.group(1).strip()
 
@@ -3021,9 +3096,9 @@ def import_multi_host_conf(payload: NginxImportPayload, req: Request, db: Sessio
     if not raw_conf:
         raise HTTPException(status_code=400, detail="Configuration text is empty.")
 
-    # Split by 'server {'
-    parts = re.split(r'\bserver\s*\{', raw_conf, flags=re.IGNORECASE)
-    server_blocks = [p for p in parts if "proxy_pass" in p or "server_name" in p or "fastcgi_pass" in p]
+    # Extract complete, uncommented server blocks
+    server_blocks = [orig for orig, clean in extract_nginx_server_blocks(raw_conf)
+                     if "proxy_pass" in clean or "server_name" in clean or "fastcgi_pass" in clean]
 
     if not server_blocks:
         # Fallback to single block parsing
@@ -3171,12 +3246,9 @@ def scan_host_nginx_configs() -> list:
             if "server" not in content.lower():
                 continue
 
-            parts = re.split(r'\bserver\s*\{', content, flags=re.IGNORECASE)
-            server_blocks = [p for p in parts if "server_name" in p or "proxy_pass" in p]
-            if not server_blocks:
-                server_blocks = [content]
-
-            for block in server_blocks:
+            # Real server blocks only (commented-out examples are ignored), each with its own header and braces
+            file_redirects = {}
+            for original_block, block in extract_nginx_server_blocks(content):
                 server_name_match = re.search(r'server_name\s+([^;]+);', block, re.IGNORECASE)
                 if not server_name_match:
                     continue
@@ -3194,8 +3266,12 @@ def scan_host_nginx_configs() -> list:
                 is_pure_redirect = bool(re.search(r'return\s+301\s+https', block, re.IGNORECASE)) and not has_proxy_pass
 
                 if is_pure_redirect:
+                    # Keep redirect blocks so rewriting this site's file does not drop them
+                    file_redirects.setdefault(primary_domain, []).append(original_block.strip())
                     if primary_domain in domain_map:
                         domain_map[primary_domain]["ssl_forced"] = True
+                        if domain_map[primary_domain]["file_path"] == fpath:
+                            domain_map[primary_domain]["blocks"].append(original_block.strip())
                     continue
 
                 fastcgi_match = re.search(r'fastcgi_pass\s+([^;]+);', block, re.IGNORECASE)
@@ -3246,25 +3322,42 @@ def scan_host_nginx_configs() -> list:
                     "block_exploits": block_exploits,
                     "ssl_forced": ssl_forced,
                     "ssl_provider": ssl_provider,
-                    "custom_nginx_config": block.strip(),
+                    "blocks": file_redirects.get(primary_domain, []) + [original_block.strip()],
                     "has_proxy_pass": has_proxy_pass
                 }
 
                 if primary_domain in domain_map:
                     existing_entry = domain_map[primary_domain]
+                    same_file = existing_entry["file_path"] == fpath
                     if not existing_entry["has_proxy_pass"] and has_proxy_pass:
+                        if same_file:
+                            host_entry["blocks"] = existing_entry["blocks"] + [original_block.strip()]
                         domain_map[primary_domain] = host_entry
                     elif existing_entry["forward_host"] in ["127.0.0.1", "localhost"] and forward_host not in ["127.0.0.1", "localhost"]:
+                        if same_file:
+                            host_entry["blocks"] = existing_entry["blocks"] + [original_block.strip()]
                         domain_map[primary_domain] = host_entry
-                    elif not existing_entry["ssl_forced"] and ssl_forced:
-                        existing_entry["ssl_forced"] = True
-                        existing_entry["ssl_provider"] = ssl_provider
+                    else:
+                        if same_file:
+                            existing_entry["blocks"].append(original_block.strip())
+                        if not existing_entry["ssl_forced"] and ssl_forced:
+                            existing_entry["ssl_forced"] = True
+                            existing_entry["ssl_provider"] = ssl_provider
                 else:
                     domain_map[primary_domain] = host_entry
         except Exception as e:
             print(f"Notice: Parsing {fpath}: {e}")
 
-    return list(domain_map.values())
+    results = []
+    for entry in domain_map.values():
+        # Store the site's complete, original server blocks; generate_nginx_config writes them back verbatim
+        seen = []
+        for b in entry.pop("blocks"):
+            if b not in seen:
+                seen.append(b)
+        entry["custom_nginx_config"] = "\n\n".join(seen) + "\n"
+        results.append(entry)
+    return results
 
 def sync_host_nginx_into_db(db: Session, force_replace_demo: bool = False) -> dict:
     discovered = scan_host_nginx_configs()
