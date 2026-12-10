@@ -400,19 +400,26 @@ uvicorn app:app --host 0.0.0.0 --port 8000 --reload
 
 ## Default Administrator Credentials
 
-When the application boots for the first time on a new installation or database, it **automatically provisions default administrator credentials**:
+When the application boots for the first time on a database with no Super Admin, it creates one:
 
-- **Username**: `admin`
-- **Password**: `admin`
+- **Username**: `admin` (or `ADMIN_USER`)
+- **Password**: the value of `ADMIN_PASS` if set; otherwise a **random password** that is printed in the server log and saved to `.initial_admin_password` next to `app.py` (readable by its owner only, ignored by git)
 - **Role**: `super_admin` (Full Rights)
-- **Email**: `admin@novacloudedges.com`
 
-> **Note**: You can customize initial credentials prior to first boot via environment variables:
+> To choose the initial credentials yourself, set them before the first boot:
 > ```bash
 > export ADMIN_USER="my_custom_admin"
 > export ADMIN_PASS="MySuperSecretPassword123!"
 > ```
-> Authenticate using your provisioned Super Admin credentials. Remember to rotate your password regularly using the profile settings in the top navigation bar.
+> Change the password from the profile menu after signing in, then delete `.initial_admin_password`. Existing installations keep their current accounts and passwords.
+
+### Security notes
+
+- Every `/api/` endpoint requires a signed-in session, except sign-in and password recovery.
+- Passwords are stored as salted PBKDF2-SHA256 hashes. Older hashes are upgraded automatically at each user's next sign-in.
+- The session cookie is `HttpOnly` and `SameSite=Lax` (and `Secure` over HTTPS).
+- Cross-origin API access is off by default. To allow another origin, set `CORS_ORIGINS="https://console.example.com"`.
+- Config backups are kept in `/etc/nginx/nova-backups/` so Nginx never loads them.
 
 ---
 

@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 *.sqlite
 active_sessions.json
+.initial_admin_password

@@ -23,6 +23,7 @@ from fastapi import FastAPI, HTTPException, Request, Depends, Query, UploadFile,
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy import (
     create_engine, Column, Integer, String, Text, Boolean, Date, DateTime, text
@@ -441,9 +442,13 @@ app = FastAPI(
     version="2.0.0"
 )
 
+# The console is served from the same origin as the API, so no cross-origin access is needed by default.
+# To allow other origins (e.g. a separate frontend), set CORS_ORIGINS="https://a.example,https://b.example".
+CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -453,6 +458,21 @@ static_dir = os.path.join(os.path.dirname(__file__), "static")
 if not os.path.exists(static_dir):
     os.makedirs(static_dir, exist_ok=True)
 app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+# ---------------------------------------------------------
+# API Authentication Gate
+# ---------------------------------------------------------
+# Every /api/ route requires a valid signed-in session, except the endpoints used before sign-in.
+PUBLIC_API_PATHS = {"/api/auth/login", "/api/auth/forgot-password"}
+
+@app.middleware("http")
+async def require_api_session(request: Request, call_next):
+    path = request.url.path.rstrip("/") or "/"
+    if path.startswith("/api/") and request.method != "OPTIONS" and path not in PUBLIC_API_PATHS:
+        sess = await run_in_threadpool(get_session_user, request)
+        if not sess:
+            return JSONResponse(status_code=401, content={"detail": "Session expired or invalid. Please sign in."})
+    return await call_next(request)
 
 # ---------------------------------------------------------
 # Favicon & Telemetry Metrics Engine
@@ -643,23 +663,51 @@ def validate_password_strength(password: str):
     if not (has_letters and has_numbers_or_symbols):
         raise HTTPException(status_code=400, detail="Password must contain a mix of letters and digits or symbols.")
 
+PBKDF2_ITERATIONS = 600_000
+
 def hash_password(password: str) -> str:
-    salt = secrets.token_hex(8)
-    h = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
-    return f"sha256:{salt}:{h}"
+    """Salted PBKDF2-HMAC-SHA256 (stdlib, OWASP-recommended iteration count)."""
+    salt = secrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS).hex()
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${h}"
 
 def verify_password(plain: str, stored_hash: str) -> bool:
     if not stored_hash or not plain:
         return False
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        parts = stored_hash.split("$")
+        if len(parts) == 4:
+            try:
+                iterations = int(parts[1])
+            except ValueError:
+                return False
+            salt, h = parts[2], parts[3]
+            calc = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt.encode("utf-8"), iterations).hex()
+            return secrets.compare_digest(calc, h)
     if stored_hash.startswith("sha256:"):
+        # Legacy single-round hash; upgraded to PBKDF2 on the next successful login
         parts = stored_hash.split(":")
         if len(parts) == 3:
             salt, h = parts[1], parts[2]
-            return hashlib.sha256(f"{salt}:{plain}".encode("utf-8")).hexdigest() == h
+            return secrets.compare_digest(hashlib.sha256(f"{salt}:{plain}".encode("utf-8")).hexdigest(), h)
     return False
 
+def password_needs_rehash(stored_hash: str) -> bool:
+    if not stored_hash or not stored_hash.startswith("pbkdf2_sha256$"):
+        return True
+    try:
+        return int(stored_hash.split("$")[1]) < PBKDF2_ITERATIONS
+    except (IndexError, ValueError):
+        return True
+
+INITIAL_ADMIN_PASSWORD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".initial_admin_password")
+
 def ensure_default_admin(db: Optional[Session] = None):
-    """Guarantees a default super_admin account exists in the database for zero-friction setup."""
+    """
+    Creates the first super_admin account when the database has none.
+    The password comes from ADMIN_PASS; if that is not set, a random one is generated, printed to the
+    server log and saved (owner-readable only) to .initial_admin_password next to app.py.
+    """
     close_db = False
     if db is None:
         try:
@@ -668,25 +716,38 @@ def ensure_default_admin(db: Optional[Session] = None):
         except Exception:
             return
     try:
-        admin_user = db.query(User).filter(User.username == "admin").first()
-        if not admin_user:
-            default_user = os.getenv("ADMIN_USER", "admin")
-            default_pass = os.getenv("ADMIN_PASS", "admin")
-            new_admin = User(
-                username=default_user,
-                full_name="System Administrator",
-                email="admin@novacloudedges.com",
-                role="super_admin",
-                is_active=True,
-                password_hash=hash_password(default_pass)
-            )
-            db.add(new_admin)
-            db.commit()
-            print("==================================================================")
-            print(f"[Init] Auto-created default administrator account:")
-            print(f"       Username: {default_user}")
+        if db.query(User).filter(User.role == "super_admin").first():
+            return
+        default_user = (os.getenv("ADMIN_USER", "admin") or "admin").strip().lower()
+        if db.query(User).filter(User.username == default_user).first():
+            return
+        env_pass = os.getenv("ADMIN_PASS")
+        default_pass = env_pass if env_pass else secrets.token_urlsafe(12)
+        new_admin = User(
+            username=default_user,
+            full_name="System Administrator",
+            email="admin@novacloudedges.com",
+            role="super_admin",
+            is_active=True,
+            password_hash=hash_password(default_pass)
+        )
+        db.add(new_admin)
+        db.commit()
+        print("==================================================================")
+        print("[Init] Created the first Super Admin account:")
+        print(f"       Username: {default_user}")
+        if env_pass:
+            print("       Password: (the value of ADMIN_PASS)")
+        else:
             print(f"       Password: {default_pass}")
-            print("==================================================================")
+            try:
+                fd = os.open(INITIAL_ADMIN_PASSWORD_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(f"username: {default_user}\npassword: {default_pass}\n")
+                print(f"       (also saved to {INITIAL_ADMIN_PASSWORD_FILE}; change it after signing in)")
+            except Exception as ex:
+                print(f"Notice: Could not save initial admin password file: {ex}")
+        print("==================================================================")
     except Exception as e:
         print(f"Notice: Default admin initialization: {e}")
     finally:
@@ -1281,6 +1342,104 @@ def format_nginx_access_rules(rules_text: Optional[str]) -> str:
     indented = [f"    {l}" for l in ordered]
     return "\n    # IP Access Control (Whitelisting & Restrictions)\n" + "\n".join(indented) + "\n"
 
+ACCESS_RULES_BEGIN = "# BEGIN Nova IP access rules"
+ACCESS_RULES_END = "# END Nova IP access rules"
+
+def is_full_server_config(text: Optional[str]) -> bool:
+    """True when the stored custom config is one or more complete server blocks (e.g. an imported site)."""
+    return bool(text and extract_nginx_server_blocks(text))
+
+def inject_access_rules_into_server_blocks(config: str, access_block: str) -> str:
+    """
+    Writes the host's IP access rules into every serving server block of a full config.
+    Rules previously written by Nova (between the BEGIN/END markers) are replaced, never duplicated.
+    Pure HTTP->HTTPS redirect blocks are left alone.
+    """
+    config = re.sub(rf'[ \t]*{re.escape(ACCESS_RULES_BEGIN)}.*?{re.escape(ACCESS_RULES_END)}[ \t]*\n?', '', config, flags=re.DOTALL)
+    if not access_block.strip():
+        return config
+    marked = f"    {ACCESS_RULES_BEGIN}{access_block.rstrip()}\n    {ACCESS_RULES_END}\n"
+    out = []
+    pos = 0
+    for original, clean in extract_nginx_server_blocks(config):
+        start = config.index(original, pos)
+        out.append(config[pos:start])
+        is_redirect = bool(re.search(r'return\s+30[12]\s+https', clean, re.IGNORECASE)) and "proxy_pass" not in clean \
+            and "fastcgi_pass" not in clean and not re.search(r'\broot\s', clean)
+        if is_redirect:
+            out.append(original)
+        else:
+            brace = original.index("{") + 1
+            out.append(original[:brace] + "\n" + marked + original[brace:].lstrip("\n"))
+        pos = start + len(original)
+    out.append(config[pos:])
+    return "".join(out)
+
+def apply_field_changes_to_full_config(config: str, old: dict, host) -> str:
+    """
+    For hosts stored as complete server blocks (imported sites), apply edits made in the host form:
+    upstream target, domain names, document root and PHP-FPM socket. Comments are left untouched.
+    """
+    def sub_directives(text: str, directive: str, matcher, replacement: str) -> str:
+        masked = mask_nginx_comments(text)
+        pattern = re.compile(rf'(?<![\w$]){directive}\s+([^;]+);', re.IGNORECASE)
+        pieces = []
+        last = 0
+        for m in pattern.finditer(masked):
+            if matcher(m.group(1).strip()):
+                pieces.append(text[last:m.start()])
+                pieces.append(f"{directive} {replacement};")
+                last = m.end()
+        pieces.append(text[last:])
+        return "".join(pieces)
+
+    # Upstream target (reverse proxy)
+    new_target = (host.forward_scheme, host.forward_host, int(host.forward_port or 0))
+    old_target = (old["forward_scheme"], old["forward_host"], int(old["forward_port"] or 0))
+    if new_target != old_target and old["forward_host"]:
+        default_port = 443 if old_target[0] == "https" else 80
+        def is_old_upstream(val: str) -> bool:
+            m = re.match(r'(https?)://([^:/\s]+)(?::(\d+))?(/.*)?$', val, re.IGNORECASE)
+            if not m:
+                return False
+            port = int(m.group(3)) if m.group(3) else default_port
+            return m.group(1).lower() == old_target[0] and m.group(2).lower() == old_target[1].lower() and port == old_target[2]
+        masked = mask_nginx_comments(config)
+        pieces = []
+        last = 0
+        for m in re.finditer(r'(?<![\w$])proxy_pass\s+([^;]+);', masked, re.IGNORECASE):
+            val = m.group(1).strip()
+            if is_old_upstream(val):
+                path = re.match(r'https?://[^/\s]+(/.*)?$', val, re.IGNORECASE).group(1) or ""
+                pieces.append(config[last:m.start()])
+                pieces.append(f"proxy_pass {new_target[0]}://{new_target[1]}:{new_target[2]}{path};")
+                last = m.end()
+        pieces.append(config[last:])
+        config = "".join(pieces)
+
+    # Domain names
+    old_domains = [d.strip().lower() for d in (old["domain_names"] or "").replace(",", " ").split() if d.strip()]
+    new_domains = [d.strip() for d in (host.domain_names or "").replace(",", " ").split() if d.strip()]
+    if new_domains and [d.lower() for d in new_domains] != old_domains and old_domains:
+        old_set = set(old_domains)
+        config = sub_directives(config, "server_name",
+                                lambda v: set(x.lower() for x in v.split()) == old_set,
+                                " ".join(new_domains))
+
+    # Document root
+    if (host.root_path or "") != (old["root_path"] or "") and old["root_path"] and host.root_path:
+        config = sub_directives(config, "root", lambda v: v == old["root_path"].strip(), host.root_path.strip())
+
+    # PHP-FPM socket
+    old_sock = (old["php_fpm_socket"] or "").strip()
+    if (host.php_fpm_socket or "").strip() != old_sock or (host.php_version or "") != (old["php_version"] or ""):
+        if old_sock:
+            new_sock = resolve_php_fpm_socket(host.php_version, host.php_fpm_socket)
+            config = sub_directives(config, "fastcgi_pass", lambda v: v == old_sock, new_sock)
+            host.php_fpm_socket = new_sock
+
+    return config
+
 def generate_nginx_config(host: ProxyHost, db: Session) -> str:
     """Generates production-grade Nginx server configuration blocks with custom suspension page."""
     domains = host.domain_names.replace(",", " ")
@@ -1429,8 +1588,8 @@ server {{
     # If custom config is a complete valid server block, return it directly without nesting
     if not host.is_suspended and host.custom_nginx_config and host.custom_nginx_config.strip():
         cleaned_custom = host.custom_nginx_config.strip()
-        if re.search(r'\bserver\s*\{', cleaned_custom, re.IGNORECASE):
-            return cleaned_custom + "\n"
+        if is_full_server_config(cleaned_custom):
+            return inject_access_rules_into_server_blocks(cleaned_custom, access_block).strip() + "\n"
 
     custom_block = ""
     if host.custom_nginx_config and host.custom_nginx_config.strip():
@@ -1604,54 +1763,118 @@ server {{
 """
     return config
 
-def find_host_nginx_config_file(domain_names: str) -> Optional[str]:
-    """Finds existing active or configured Nginx site file for domain on the Linux host."""
-    domains = [d.strip().lower() for d in domain_names.replace(",", " ").split() if d.strip()]
-    if not domains:
-        return None
-    primary_domain = domains[0]
+NOVA_BACKUP_DIR = "/etc/nginx/nova-backups"
 
-    search_dirs = ["/etc/nginx/sites-available", "/etc/nginx/sites-enabled", "/etc/nginx/conf.d"]
-    # 1. Match by exact filenames
-    for d in search_dirs:
-        if os.path.isdir(d):
-            for cand in [f"{primary_domain}.conf", primary_domain, f"site_{primary_domain}.conf", f"{primary_domain}-proxy.conf"]:
-                p = os.path.join(d, cand)
-                if os.path.isfile(p):
-                    return os.path.realpath(p)
+def nova_backup_path(target_path: str, suffix: str) -> str:
+    """Backups live outside sites-enabled/conf.d so Nginx never loads them as extra config."""
+    try:
+        os.makedirs(NOVA_BACKUP_DIR, exist_ok=True)
+        return os.path.join(NOVA_BACKUP_DIR, os.path.basename(target_path) + suffix)
+    except Exception:
+        return target_path + suffix
 
-    # 2. Match by server_name inside files
-    for d in search_dirs:
-        if os.path.isdir(d):
-            try:
-                for fname in sorted(os.listdir(d)):
-                    p = os.path.join(d, fname)
+def _domain_list(domain_names: Optional[str]) -> list:
+    return [d.strip().lower() for d in (domain_names or "").replace(",", " ").split() if d.strip()]
+
+def find_host_nginx_config_file(domain_names: str, previous_domain_names: Optional[str] = None) -> Optional[str]:
+    """Finds the existing Nginx site file for the domain(s) on the host (also under its previous names after a rename)."""
+    for names in [domain_names, previous_domain_names]:
+        domains = _domain_list(names)
+        if not domains:
+            continue
+        primary_domain = domains[0]
+
+        search_dirs = ["/etc/nginx/sites-available", "/etc/nginx/sites-enabled", "/etc/nginx/conf.d"]
+        # 1. Match by exact filenames
+        for d in search_dirs:
+            if os.path.isdir(d):
+                for cand in [f"{primary_domain}.conf", primary_domain, f"site_{primary_domain}.conf", f"{primary_domain}-proxy.conf"]:
+                    p = os.path.join(d, cand)
                     if os.path.isfile(p):
-                        try:
-                            with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                                c = f.read()
-                            for dom in domains:
-                                if re.search(rf'server_name\s+[^;]*\b{re.escape(dom)}\b', c, re.IGNORECASE):
-                                    return os.path.realpath(p)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+                        return os.path.realpath(p)
+
+        # 2. Match by (uncommented) server_name inside files
+        for d in search_dirs:
+            if os.path.isdir(d):
+                try:
+                    for fname in sorted(os.listdir(d)):
+                        p = os.path.join(d, fname)
+                        if os.path.isfile(p) and not re.search(r'\.(bak\w*|nova_live|bak_deleted)$|\.bak\.', fname):
+                            try:
+                                with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                                    c = mask_nginx_comments(f.read())
+                                for dom in domains:
+                                    if re.search(rf'server_name\s+[^;]*(?<![\w.-]){re.escape(dom)}(?![\w.-])', c, re.IGNORECASE):
+                                        return os.path.realpath(p)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
     return None
 
-def write_and_reload_nginx_host(host: ProxyHost, db: Session) -> dict:
+def split_host_blocks_from_config(content: str, domains: list) -> tuple:
+    """
+    Separates the server blocks that belong to the given domains from everything else in a config file.
+    Returns (remaining_text, [own_block_texts]). Nova-generated header comments for those domains are removed too.
+    Other sites' server blocks, upstream/map blocks and comments stay untouched in remaining_text.
+    """
+    dom_set = set(d.lower() for d in domains)
+    own = []
+    out = []
+    pos = 0
+    for original, clean in extract_nginx_server_blocks(content):
+        start = content.index(original, pos)
+        names = set()
+        for m in re.finditer(r'server_name\s+([^;]+);', clean, re.IGNORECASE):
+            names.update(x.lower() for x in m.group(1).split())
+        between = content[pos:start]
+        if names & dom_set:
+            # Drop Nova's numbered section labels (e.g. "# 1. HTTP Redirect to HTTPS") that introduce this block
+            between = re.sub(r'(?:[ \t]*#\s*\d+\.\s[^\n]*\n[ \t\n]*)+$', '', between)
+        out.append(between)
+        if names & dom_set:
+            own.append(original)
+        else:
+            out.append(original)
+        pos = start + len(original)
+    out.append(content[pos:])
+    remaining = "".join(out)
+
+    # Drop Nova header comments (and section labels) that belong to these domains
+    def drop_header(m):
+        dm = re.search(r'#\s*Domain\(s\):\s*([^\n]+)', m.group(0))
+        if dm and set(x.lower() for x in dm.group(1).split()) & dom_set:
+            return ""
+        return m.group(0)
+    remaining = re.sub(r'# =+\n# Nova Proxy Admin[^\n]*\n(?:#[^\n]*\n)*?# =+\n', drop_header, remaining)
+    remaining = re.sub(r'\n{3,}', '\n\n', remaining)
+    return remaining, own
+
+def has_nginx_directives(text: str) -> bool:
+    return bool(mask_nginx_comments(text or "").strip())
+
+def merge_host_config_into_file(existing: str, conf_content: str, domains: list) -> str:
+    """Replaces only this host's server blocks inside a (possibly shared) config file."""
+    remaining, _ = split_host_blocks_from_config(existing or "", domains)
+    if has_nginx_directives(remaining):
+        return remaining.rstrip() + "\n\n" + conf_content.strip() + "\n"
+    return conf_content.strip() + "\n"
+
+def write_and_reload_nginx_host(host: ProxyHost, db: Session, previous_domain_names: Optional[str] = None) -> dict:
     """
     Writes the active or suspended Nginx configuration for the given host
     to the host filesystem and safely reloads Nginx while preserving existing configs.
+    Only this host's own server blocks are replaced; other sites sharing the same file are kept.
     """
     if platform.system() != "Linux" or not os.path.isdir("/etc/nginx"):
         return {"status": "skipped", "message": "Host system is not Linux or /etc/nginx is missing"}
 
-    domains = [d.strip().lower() for d in host.domain_names.replace(",", " ").split() if d.strip()]
+    domains = _domain_list(host.domain_names)
     primary_domain = domains[0] if domains else f"site_{host.id}"
     safe_name = re.sub(r'[^a-zA-Z0-9_\.-]', '_', primary_domain)
+    match_domains = list(dict.fromkeys(domains + _domain_list(previous_domain_names)))
 
-    target_path = find_host_nginx_config_file(host.domain_names)
+    target_path = find_host_nginx_config_file(host.domain_names, previous_domain_names)
     is_new = False
     if not target_path:
         is_new = True
@@ -1664,33 +1887,49 @@ def write_and_reload_nginx_host(host: ProxyHost, db: Session) -> dict:
         else:
             return {"status": "error", "message": "Cannot determine Nginx sites configuration directory"}
 
-    live_backup_path = target_path + ".nova_live"
-    backup_path = target_path + ".bak_nova"
-
-    # If suspending, backup live untouched configuration first
-    if host.is_suspended and os.path.isfile(target_path) and not os.path.isfile(live_backup_path):
+    live_backup_path = nova_backup_path(target_path, ".nova_live")
+    legacy_live_backup = target_path + ".nova_live"
+    if not os.path.isfile(live_backup_path) and os.path.isfile(legacy_live_backup):
         try:
-            shutil.copy2(target_path, live_backup_path)
+            shutil.move(legacy_live_backup, live_backup_path)
         except Exception:
-            pass
+            live_backup_path = legacy_live_backup
+    backup_path = nova_backup_path(target_path, ".bak_nova")
 
-    # If unsuspending and live backup exists, restore it directly
+    existing_content = ""
+    if os.path.isfile(target_path):
+        try:
+            with open(target_path, "r", encoding="utf-8", errors="ignore") as f:
+                existing_content = f.read()
+        except Exception:
+            existing_content = ""
+
+    # If suspending, keep this host's live server blocks so they can be restored exactly
+    if host.is_suspended and existing_content and not os.path.isfile(live_backup_path):
+        _, own_blocks = split_host_blocks_from_config(existing_content, match_domains)
+        if own_blocks:
+            try:
+                with open(live_backup_path, "w", encoding="utf-8") as f:
+                    f.write("\n\n".join(own_blocks) + "\n")
+            except Exception:
+                pass
+
+    restored_from_live = False
     if not host.is_suspended and os.path.isfile(live_backup_path):
+        # Unsuspending: put back the host's original blocks (older backups may hold the whole file)
         try:
-            shutil.copy2(live_backup_path, target_path)
-            t_res = subprocess.run(["nginx", "-t"], capture_output=True, text=True, timeout=8)
-            if t_res.returncode == 0:
-                os.remove(live_backup_path)
-                subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, text=True, timeout=8)
-                return {
-                    "status": "success",
-                    "message": f"{primary_domain} unsuspended and original live configuration restored",
-                    "file": target_path
-                }
+            with open(live_backup_path, "r", encoding="utf-8", errors="ignore") as f:
+                live_content = f.read()
+            _, own_live = split_host_blocks_from_config(live_content, match_domains)
+            if own_live:
+                conf_content = "\n\n".join(own_live)
+                restored_from_live = True
         except Exception:
             pass
+    if not restored_from_live:
+        conf_content = generate_nginx_config(host, db)
 
-    conf_content = generate_nginx_config(host, db)
+    new_content = merge_host_config_into_file(existing_content, conf_content, match_domains)
 
     if os.path.isfile(target_path):
         try:
@@ -1700,7 +1939,7 @@ def write_and_reload_nginx_host(host: ProxyHost, db: Session) -> dict:
 
     try:
         with open(target_path, "w", encoding="utf-8") as f:
-            f.write(conf_content)
+            f.write(new_content)
 
         # If written to sites-available, verify if already enabled before creating symlink
         if "/sites-available/" in target_path and os.path.isdir("/etc/nginx/sites-enabled"):
@@ -1724,15 +1963,33 @@ def write_and_reload_nginx_host(host: ProxyHost, db: Session) -> dict:
         if t_res.returncode != 0:
             if os.path.isfile(backup_path):
                 shutil.copy2(backup_path, target_path)
+                try:
+                    os.remove(backup_path)
+                except Exception:
+                    pass
             elif is_new and os.path.isfile(target_path):
                 try:
                     os.remove(target_path)
                 except Exception:
                     pass
+                # Also remove the sites-enabled link created above, or it would dangle and break nginx -t
+                if os.path.isdir("/etc/nginx/sites-enabled"):
+                    link = os.path.join("/etc/nginx/sites-enabled", os.path.basename(target_path))
+                    if os.path.islink(link) and not os.path.exists(link):
+                        try:
+                            os.remove(link)
+                        except Exception:
+                            pass
             return {
                 "status": "error",
                 "message": f"Nginx validation failed: {t_res.stderr or t_res.stdout}"
             }
+
+        if restored_from_live:
+            try:
+                os.remove(live_backup_path)
+            except Exception:
+                pass
 
         # Reload Nginx
         r_res = subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, text=True, timeout=8)
@@ -1745,7 +2002,12 @@ def write_and_reload_nginx_host(host: ProxyHost, db: Session) -> dict:
             except Exception:
                 pass
 
-        state_label = "Suspended (503 Page Active)" if host.is_suspended else "Active (Reverse Proxy Live)"
+        if host.is_suspended:
+            state_label = "Suspended (503 Page Active)"
+        elif restored_from_live:
+            state_label = "Active (original live configuration restored)"
+        else:
+            state_label = "Active (Reverse Proxy Live)"
         return {
             "status": "success",
             "message": f"{primary_domain} set to {state_label} and Nginx reloaded successfully",
@@ -1758,6 +2020,54 @@ def write_and_reload_nginx_host(host: ProxyHost, db: Session) -> dict:
             except Exception:
                 pass
         return {"status": "error", "message": f"Failed applying Nginx configuration: {str(e)}"}
+
+def remove_host_from_nginx(domain_names: str) -> dict:
+    """
+    Removes a host's server blocks from Nginx. A file used only by this host is archived (.bak_deleted)
+    and disabled; in a shared file only this host's blocks are removed. Rolls back if nginx -t fails.
+    """
+    if platform.system() != "Linux" or not os.path.isdir("/etc/nginx"):
+        return {"status": "skipped"}
+    target_file = find_host_nginx_config_file(domain_names)
+    if not target_file or not os.path.isfile(target_file):
+        return {"status": "skipped", "message": "No Nginx file found for host"}
+    domains = _domain_list(domain_names)
+    with open(target_file, "r", encoding="utf-8", errors="ignore") as f:
+        content = f.read()
+    remaining, own = split_host_blocks_from_config(content, domains)
+    backup_deleted = nova_backup_path(target_file, f".bak_deleted.{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}")
+    shared = has_nginx_directives(remaining)
+    removed_links = []
+    try:
+        shutil.copy2(target_file, backup_deleted)
+        if shared:
+            with open(target_file, "w", encoding="utf-8") as f:
+                f.write(remaining.rstrip() + "\n")
+        else:
+            for d in ["/etc/nginx/sites-enabled", "/etc/nginx/conf.d"]:
+                if os.path.isdir(d):
+                    for entry in os.listdir(d):
+                        ep = os.path.join(d, entry)
+                        if os.path.islink(ep) and os.path.realpath(ep) == os.path.realpath(target_file):
+                            removed_links.append((ep, os.readlink(ep)))
+                            os.remove(ep)
+            os.remove(target_file)
+
+        t_res = subprocess.run(["nginx", "-t"], capture_output=True, text=True, timeout=8)
+        if t_res.returncode != 0:
+            shutil.copy2(backup_deleted, target_file)
+            for ep, dest in removed_links:
+                if not os.path.lexists(ep):
+                    os.symlink(dest, ep)
+            return {"status": "error", "message": f"Nginx validation failed, host config kept: {t_res.stderr or t_res.stdout}"}
+        r_res = subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, text=True, timeout=8)
+        if r_res.returncode != 0:
+            subprocess.run(["nginx", "-s", "reload"], capture_output=True, text=True, timeout=8)
+        return {"status": "success", "file": target_file, "shared_file": shared}
+    except Exception as e:
+        if os.path.isfile(backup_deleted) and not os.path.isfile(target_file):
+            shutil.copy2(backup_deleted, target_file)
+        return {"status": "error", "message": f"Host deletion file management: {e}"}
 
 # ---------------------------------------------------------
 # API Endpoints
@@ -1889,22 +2199,18 @@ def get_system_status(db: Session = Depends(get_db)):
 def login(data: LoginRequest, req: Request, response: Response, db: Session = Depends(get_db)):
     """Authenticate user credentials and issue session token."""
     username = data.username.strip().lower()
-    if username in ["admin", "superadmin", "root"]:
-        user = db.query(User).filter(User.username == username).first()
-        if not user and username == "root":
-            user = db.query(User).filter(User.username.in_(["superadmin", "admin"])).first()
-        if not user:
-            ensure_default_admin(db)
-            user = db.query(User).filter(User.username == username).first()
-    else:
-        user = db.query(User).filter((User.username == username) | (User.email == username)).first()
-    
+    user = db.query(User).filter((User.username == username) | (User.email == username)).first()
+
     if not user:
         raise HTTPException(status_code=401, detail="Invalid username or password.")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Account is suspended. Please contact Super Admin.")
     if not verify_password(data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    if password_needs_rehash(user.password_hash):
+        user.password_hash = hash_password(data.password)
+        db.commit()
 
     token = create_session(user, db)
     response.set_cookie(
@@ -1913,7 +2219,8 @@ def login(data: LoginRequest, req: Request, response: Response, db: Session = De
         max_age=SESSION_EXPIRY_SECONDS,
         path="/",
         samesite="lax",
-        httponly=False
+        httponly=True,
+        secure=req.url.scheme == "https" or req.headers.get("x-forwarded-proto", "") == "https"
     )
 
     client_ip = req.client.host if req.client else "127.0.0.1"
@@ -2029,8 +2336,6 @@ def forgot_password(data: ForgotPasswordRequest, req: Request, db: Session = Dep
 
     # Generate secure temporary password
     temp_pass = f"NovaTemp-{secrets.token_urlsafe(6)}!9"
-    user.password_hash = hash_password(temp_pass)
-    db.commit()
 
     # Dispatch temporary password via configured SMTP
     subject = "Nova Proxy Admin — Account Recovery Credentials"
@@ -2055,7 +2360,11 @@ Notice: Your email address ({user.email}) is permanently managed by Super Admin 
             raise_on_error=True
         )
     except Exception as e:
+        # The password is only changed once the email has been sent, so a failed send never locks anyone out
         raise HTTPException(status_code=500, detail=f"Failed to dispatch recovery email to {user.email}: {str(e)}")
+
+    user.password_hash = hash_password(temp_pass)
+    db.commit()
 
     client_ip = req.client.host if req.client else "127.0.0.1"
     audit = AuditLog(
@@ -2109,7 +2418,7 @@ def get_role_permissions(db: Session = Depends(get_db)):
 def update_role_permissions(payload: RolePermissionsUpdate, req: Request, db: Session = Depends(get_db)):
     """Allows Super Admin to customize feature permissions per role."""
     sess = get_session_user(req)
-    if sess and sess.get("role") != "super_admin":
+    if not sess or sess.get("role") != "super_admin":
         raise HTTPException(status_code=403, detail="Permission denied: Only Super Admin can modify role feature permissions.")
 
     perms = payload.permissions
@@ -2137,7 +2446,7 @@ def update_role_permissions(payload: RolePermissionsUpdate, req: Request, db: Se
 def list_users(req: Request, db: Session = Depends(get_db)):
     """List all team accounts and roles (Super Admin Only)."""
     sess = get_session_user(req)
-    if sess and sess.get("role") != "super_admin":
+    if not sess or sess.get("role") != "super_admin":
         raise HTTPException(status_code=403, detail="Permission denied: Only Super Admin can view and manage team members.")
 
     users = db.query(User).order_by(User.id.asc()).all()
@@ -2159,7 +2468,7 @@ def list_users(req: Request, db: Session = Depends(get_db)):
 def create_user(data: UserCreate, req: Request, db: Session = Depends(get_db)):
     """Allows Super Admin to add team members with assigned roles."""
     sess = get_session_user(req)
-    if sess and sess.get("role") != "super_admin":
+    if not sess or sess.get("role") != "super_admin":
         raise HTTPException(status_code=403, detail="Permission denied: Only Super Admin can create team accounts.")
 
     clean_username = data.username.strip().lower()
@@ -2228,7 +2537,7 @@ def get_user_detail(user_id: int, db: Session = Depends(get_db)):
 def update_user(user_id: int, data: UserUpdate, req: Request, db: Session = Depends(get_db)):
     """Edit user details: full_name, email, role, optional password (Super Admin Only)."""
     sess = get_session_user(req)
-    if sess and sess.get("role") != "super_admin":
+    if not sess or sess.get("role") != "super_admin":
         raise HTTPException(status_code=403, detail="Permission denied: Only Super Admin can modify team accounts.")
 
     user = db.query(User).filter(User.id == user_id).first()
@@ -2276,7 +2585,7 @@ def update_user(user_id: int, data: UserUpdate, req: Request, db: Session = Depe
 def suspend_user(user_id: int, req: Request, suspend: bool = Query(True), db: Session = Depends(get_db)):
     """Suspend or unsuspend a team user account (Super Admin Only)."""
     sess = get_session_user(req)
-    if sess and sess.get("role") != "super_admin":
+    if not sess or sess.get("role") != "super_admin":
         raise HTTPException(status_code=403, detail="Permission denied: Only Super Admin can suspend accounts.")
 
     if user_id == 1 and suspend:
@@ -2310,7 +2619,7 @@ def suspend_user(user_id: int, req: Request, suspend: bool = Query(True), db: Se
 def toggle_user_active(user_id: int, req: Request, db: Session = Depends(get_db)):
     """Toggle user active/inactive status (Super Admin Only)."""
     sess = get_session_user(req)
-    if sess and sess.get("role") != "super_admin":
+    if not sess or sess.get("role") != "super_admin":
         raise HTTPException(status_code=403, detail="Permission denied: Only Super Admin can toggle account status.")
 
     if user_id == 1:
@@ -2339,7 +2648,7 @@ def toggle_user_active(user_id: int, req: Request, db: Session = Depends(get_db)
 def delete_user(user_id: int, req: Request, db: Session = Depends(get_db)):
     """Delete team user account (Super Admin Only)."""
     sess = get_session_user(req)
-    if sess and sess.get("role") != "super_admin":
+    if not sess or sess.get("role") != "super_admin":
         raise HTTPException(status_code=403, detail="Permission denied: Only Super Admin can delete team accounts.")
 
     if user_id == 1:
@@ -2531,6 +2840,18 @@ def update_proxy_host(host_id: int, data: ProxyHostUpdate, req: Request, db: Ses
             return {"message": "Custom Nginx configuration updated successfully"}
         return {"message": "No changes applied"}
 
+    old_fields = {
+        "domain_names": host.domain_names,
+        "host_type": host.host_type,
+        "root_path": host.root_path,
+        "php_version": host.php_version,
+        "php_fpm_socket": host.php_fpm_socket,
+        "forward_scheme": host.forward_scheme,
+        "forward_host": host.forward_host,
+        "forward_port": host.forward_port,
+        "custom_nginx_config": host.custom_nginx_config,
+    }
+
     if data.domain_names is not None:
         host.domain_names = ", ".join([d.strip() for d in data.domain_names.split(",") if d.strip()])
     if data.app_name is not None:
@@ -2573,6 +2894,17 @@ def update_proxy_host(host_id: int, data: ProxyHostUpdate, req: Request, db: Ses
     if data.custom_nginx_config is not None:
         host.custom_nginx_config = data.custom_nginx_config
 
+    # Imported sites keep their original server blocks; make the form's field edits take effect on them too.
+    # Skipped when the person edited the config text themselves in this request (their text wins).
+    old_custom = old_fields["custom_nginx_config"] or ""
+    custom_untouched = (host.custom_nginx_config or "").strip() == old_custom.strip()
+    if custom_untouched and is_full_server_config(old_custom):
+        if (host.host_type or "proxy") != (old_fields["host_type"] or "proxy"):
+            # A different stack (e.g. proxy -> LEMP) needs a freshly generated config
+            host.custom_nginx_config = None
+        else:
+            host.custom_nginx_config = apply_field_changes_to_full_config(old_custom, old_fields, host)
+
     db.commit()
 
     client_ip = req.client.host if req.client else "127.0.0.1"
@@ -2585,7 +2917,7 @@ def update_proxy_host(host_id: int, data: ProxyHostUpdate, req: Request, db: Ses
     db.add(audit)
     db.commit()
 
-    nginx_res = write_and_reload_nginx_host(host, db)
+    nginx_res = write_and_reload_nginx_host(host, db, previous_domain_names=old_fields["domain_names"])
 
     return {"message": "Proxy host updated successfully", "nginx_reload": nginx_res}
 
@@ -2654,31 +2986,9 @@ def delete_proxy_host(host_id: int, req: Request, db: Session = Depends(get_db))
         raise HTTPException(status_code=404, detail="Proxy host not found")
 
     domain_label = host.domain_names
-    target_file = find_host_nginx_config_file(domain_label)
-    if target_file and os.path.isfile(target_file):
-        try:
-            # 1. Safely remove symlink from sites-enabled
-            sym = f"/etc/nginx/sites-enabled/{os.path.basename(target_file)}"
-            if os.path.islink(sym):
-                os.remove(sym)
-
-            # 2. Never destroy original configs: safely archive to .bak_deleted
-            backup_deleted = target_file + ".bak_deleted"
-            try:
-                shutil.move(target_file, backup_deleted)
-            except Exception:
-                pass
-
-            # 3. Test Nginx syntax and reload
-            t_res = subprocess.run(["nginx", "-t"], capture_output=True, timeout=5)
-            if t_res.returncode == 0:
-                subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, timeout=5)
-            else:
-                # If removing caused syntax break elsewhere, restore the file
-                if os.path.isfile(backup_deleted):
-                    shutil.move(backup_deleted, target_file)
-        except Exception as e:
-            print(f"Notice: Host deletion file management: {e}")
+    nginx_res = remove_host_from_nginx(domain_label)
+    if nginx_res.get("status") == "error":
+        print(f"Notice: {nginx_res.get('message')}")
 
     db.delete(host)
     db.commit()
@@ -2693,7 +3003,7 @@ def delete_proxy_host(host_id: int, req: Request, db: Session = Depends(get_db))
     db.add(audit)
     db.commit()
 
-    return {"message": f"Proxy host #{host_id} deleted"}
+    return {"message": f"Proxy host #{host_id} deleted", "nginx": nginx_res}
 
 @app.get("/api/hosts/{host_id}/nginx-config")
 def get_host_nginx_config(host_id: int, db: Session = Depends(get_db)):
@@ -2853,15 +3163,13 @@ def parse_nginx_server_block(text: str) -> dict:
 
 def verify_super_admin(req: Request):
     """Enforces that only super_admin / admin can perform administrative and system actions."""
+    # The role comes only from the server-side session; client-supplied role headers/params are never trusted
     sess = get_session_user(req)
     if sess and sess.get("role"):
         if sess["role"].strip().lower() in ["super_admin", "superadmin", "admin"]:
             return
-    role = req.headers.get("X-User-Role") or req.query_params.get("role")
-    if role and role.strip().lower() in ["super_admin", "superadmin", "admin"]:
-        return
-    if not sess and not role:
-        return
+    if not sess:
+        raise HTTPException(status_code=401, detail="Session expired or invalid. Please sign in.")
     raise HTTPException(
         status_code=403,
         detail="Permission Denied: Only Super Admin can perform this action."
@@ -3355,7 +3663,7 @@ def scan_host_nginx_configs() -> list:
         for b in entry.pop("blocks"):
             if b not in seen:
                 seen.append(b)
-        entry["custom_nginx_config"] = "\n\n".join(seen) + "\n"
+        entry["custom_nginx_config"] = inject_access_rules_into_server_blocks("\n\n".join(seen), "").strip() + "\n"
         results.append(entry)
     return results
 

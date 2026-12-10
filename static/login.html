@@ -403,8 +403,7 @@
           localStorage.setItem('nova_current_user', JSON.stringify(data.user));
           localStorage.setItem('nova_last_active', String(Date.now()));
 
-          // Set cookie for browser session persistence
-          document.cookie = `nova_session=${encodeURIComponent(data.token)}; path=/; max-age=86400; SameSite=Lax`;
+          // The server sets the HttpOnly nova_session cookie on this response
 
           showSuccess('Authenticated! Loading console dashboard...');
           window.location.replace('/');
